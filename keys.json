@@ -1,0 +1,5 @@
+{
+  "layout:ADA": {
+    "cmd-alt-=": "ada-status.equalize"
+  }
+}
