@@ -999,7 +999,10 @@ export default class Spaces extends View {
     const list = this.grouped(t, collapsed);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
-    if (active !== this.revealed || this.activeAt !== this.revealedAt) {
+    // Scrolled by hand: the list stays where it was put until another space becomes active
+    // (a row moving, or Asks below resizing this list, no longer pulls it back).
+    if (active !== this.revealed) this.manual = false;
+    if (active !== this.revealed || (this.activeAt !== this.revealedAt && !this.manual)) {
       this.revealed = active;
       this.revealedAt = this.activeAt;
       if (this.activeAt >= 0) this.scroll.scroll_to_item(this.activeAt);
@@ -1014,7 +1017,8 @@ export default class Spaces extends View {
           .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
-        .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
+        .on_size_change((_size, cx) => { if (this.activeAt >= 0 && !this.manual) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
+        .on_scroll_wheel(() => { this.manual = true; })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; this.drop(cx); cx.notify(); })
         // Released outside the list (or the window): the next move without the button ends the agent drag.
         .on_window_mouse_move((e, cx) => { if ((this.drag || this.pressed !== null) && e.pressed_button !== "left") { this.drag = null; this.dropOn = null; this.pressed = null; this.over = null; cx.notify(); } })

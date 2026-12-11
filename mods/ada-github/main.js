@@ -3,9 +3,19 @@
 // their parent; an issue's page shows its details, its relations as a small graph (parent,
 // sub-issues, blocked by, blocking) and its discussion. Projects list their items by
 // Status. Reads only when the panel opens, the repo changes or Refresh is pressed.
+//
+// The open issues, the closed ones changed last, the list of projects and a project's
+// open items come from one read shared with the Issues graph (see hub.js): whichever
+// panel reads the repo, both show it. Only what that read doesn't hold is asked for
+// here: an issue's page, All issues, older closed ones, a project's closed items, and a
+// project whose open items aren't all open issues of this repo.
+//
+// Another mod can ask for an issue's page by setting the shared "ada.openIssue" to
+// { repo, number, at } (the Issues graph does, on a click).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView, Avatar, AvatarImage, AvatarFallback } from "gpui-base";
-import { spaces, panes, focused, exec, theme, shared, setShared, settings, appHome } from "herdr";
+import { spaces, panes, focused, exec, theme, shared, setShared, settings, appHome, layout, window as appWindow } from "herdr";
+import * as hub from "./hub.js";
 
 // A colour with alpha `a` (0 to 1). An #rrggbb gains it; an #rrggbbaa (a theme colour
 // that has its own, like a translucent border) scales it; anything else is left as is.
@@ -131,6 +141,8 @@ function matches(x, query, extra = {}) {
 
 const PROJECT_PAGES = 10; // up to 1,000 items, 100 a page
 
+const OPEN = "ada.openIssue";
+const REMOTE = "ada.folderRemote"; // folder -> the GitHub repo of the remote chosen for it, when it has several
 const STALE = 5 * 60 * 1000; // what was read longer ago than this is read again (behind what's shown) when you come back
 
 // Kept for the life of the app rather than of the panel, so moving between tabs, panes,
@@ -145,14 +157,59 @@ const store = {
   projects: {},      // "projectId open|all" -> { data, at, loading, pages, error }
   folded: new Set(), // milestone groups folded shut: "<project id> <milestone>", kept across restarts
   avatars: new Map(), // login -> "wanted" | "ready" | "failed"
-  pinned: null,       // a repo shown wherever you are, or null
   recent: [],         // repos shown lately, latest first
-  picked: {},         // folder -> the remote's repo chosen for it (when it has several)
-  panes: {},          // pane -> { info: what its folder holds, chosen: a repo picked in it, chosenFor }
+  panes: {},          // pane -> { info: what its folder holds }
   wanted: [],         // logins whose picture is still to read
+  rev: -1,            // the shared read (hub.js) as last put into lists, projectLists and projects
+  asked: undefined,   // the last "ada.openIssue" answered (its `at`)
 };
 const AVATARS = "data/github/avatars"; // under the app's folder, where image() looks
 const fresh = (c) => Boolean(c) && Date.now() - c.at < STALE;
+
+// Puts what the shared read holds where the views look: the Open and Closed lists, the
+// list of projects, and each of the repo's projects whose open items are exactly open
+// issues read here (the project's own count says so; one with pull requests, drafts or
+// another repo's issues is read on its own, as before).
+const complete = (h) => hub.whole(h) && !h.capped && !h.closed.after;
+function adopt() {
+  if (store.rev === hub.rev()) return;
+  store.rev = hub.rev();
+  for (const repo of new Set([store.repo, ...store.recent])) {
+    const h = hub.peek(repo);
+    if (!h) continue;
+    const state = { at: h.at, loading: hub.busy(h), error: h.error };
+    // GitHub lists issues by their last change; the read has them oldest first.
+    const open = [...h.open].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    store.lists[`${repo} OPEN`] = { issues: open, total: Math.max(h.total, open.length), after: null, ...state };
+    // Closed: the read's hundred, then any older ones "Load more" added after them.
+    const was = store.lists[`${repo} CLOSED`], seen = new Set(h.closed.issues.map((x) => x.number));
+    const older = was?.more ? was.issues.filter((x) => !seen.has(x.number)) : [];
+    store.lists[`${repo} CLOSED`] = { issues: [...h.closed.issues, ...older], total: h.closed.total, after: older.length ? was.after : h.closed.after, more: older.length > 0, ...state };
+    if (h.projects) store.projectLists[repo] = { list: h.projects, ...state };
+    // All: when the read holds every issue (every open one, every closed one), it is the list.
+    if (complete(h)) store.lists[`${repo} ALL`] = { issues: [...open, ...h.closed.issues].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)), total: open.length + h.closed.total, after: null, ...state, shared: true };
+    if (!hub.whole(h) || h.capped || h.error) continue;
+    for (const p of h.projects ?? []) {
+      if (!p.linked || p.open == null || !p.options) continue;
+      const items = [];
+      for (const x of h.open) {
+        const it = (x.projectItems?.nodes ?? []).find((n) => n?.project?.id === p.id);
+        if (it) items.push({ id: it.id, fieldValueByName: it.fieldValueByName, content: { ...x, __typename: "Issue", repository: { nameWithOwner: repo }, milestone: x.milestone ? { ...x.milestone, ...h.milestones[x.milestone.title] } : null } });
+      }
+      const k = `${p.id} open`;
+      if (items.length === p.open) store.projects[k] = { data: { title: p.title, url: p.url, field: { options: p.options }, items }, at: h.at, shared: true, fromRepo: repo };
+      else if (store.projects[k]?.shared) delete store.projects[k]; // no longer the whole of it: read on its own
+    }
+  }
+  // A project's own read (this panel's, or the Issues graph's Project tab), when newer.
+  for (const id of hub.projectIds()) {
+    const e = hub.peekProject(id), k = `${id} open`, c = store.projects[k];
+    if (!e?.data) { if (e?.error && !hub.busy(e)) store.projects[k] = { ...c, at: e.at, error: e.error }; continue; }
+    const loading = hub.busy(e);
+    if (!e.partial && (!c?.at || c.shared || e.at >= c.at)) store.projects[k] = { data: e.data, at: e.at, error: e.error, loading, shared: true };
+    else if (e.partial && !c?.data) store.projects[k] = { data: e.data, at: 0, loading, shared: true };
+  }
+}
 
 async function gql(query, vars) {
   const args = ["api", "graphql", "-f", `query=${query}`];
@@ -170,6 +227,15 @@ function location() {
   const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+}
+
+// Whether the layout node `hit` accepts is on screen: nothing above it hidden, every
+// stack turned to it.
+function shownTo(node, hit, path = []) {
+  if (!node || typeof node !== "object") return false;
+  const at = [...path, node];
+  if (hit(node)) return at.every((n, i) => !n.hidden && (n.type !== "stack" || !at[i + 1] || (n.active ?? n.children?.[0]?.id) === at[i + 1].id));
+  return (node.children ?? []).some((c) => shownTo(c, hit, at));
 }
 
 // The repo for a folder: the one it's in; else, when it holds repos (a folder of
@@ -199,7 +265,7 @@ export default class GitHub extends View {
   init(_props, cx) {
     if (!store.restored) {
       store.restored = true;
-      try { store.pinned = localStorage.getItem("pinned") || null; store.recent = JSON.parse(localStorage.getItem("recent") || "[]"); } catch {}
+      try { localStorage.removeItem("pinned"); store.recent = JSON.parse(localStorage.getItem("recent") || "[]"); } catch {}
       try { store.folded = new Set(JSON.parse(localStorage.getItem("folded") || "[]")); } catch {}
       // Where you were in each repo (view, open page, project, filters, scroll), so a restart
       // of the app or a reload of this mod comes back to it rather than to the issue list.
@@ -213,7 +279,10 @@ export default class GitHub extends View {
     this.projectSearch = InputState.new();
     this.projectSearch.on("change", (_e, cx) => cx.notify());
     this.check(cx);
-    cx.timer.every(500, (cx) => { this.check(cx); this.fetchAvatars(cx); }); // a moved focus or cd, pictures newly shown: local checks only
+    cx.timer.every(500, (cx) => { // a moved focus or cd, pictures newly shown, what another panel read or asked for: local checks only
+      this.check(cx); this.fetchAvatars(cx); this.answer(cx); this.keepFresh(cx);
+      if (hub.rev() !== this.rev) { this.rev = hub.rev(); cx.notify(); }
+    });
   }
 
   // Where you are in the shown repo: which view, and in each its open page (an issue,
@@ -241,28 +310,25 @@ export default class GitHub extends View {
   // The focused pane's record: what its folder holds, and a repo you chose while in it.
   pane() {
     const f = focused(), id = f?.pane ?? `tab:${f?.tab}`;
-    return (store.panes[id] ??= { info: null, chosen: null, chosenFor: null });
+    return (store.panes[id] ??= { info: null });
   }
-  // What a pane shows. Pinned: the pinned repo, wherever you are. Otherwise the repo you
-  // chose in that pane (while its folder still gives the repo it gave then), else its
-  // folder's. Where you are inside a repo (view, page, filters, scroll) belongs to the
+  // What a pane shows: its folder's repo, and nothing else, so what is shown never differs
+  // from the git of the folder you're in. Where you are inside a repo (view, page, filters, scroll) belongs to the
   // repo, so panes on the same repo show the same thing and switching between them
   // changes nothing.
   target(ps) {
-    if (store.pinned) return store.pinned;
-    const here = ps.info?.here ?? null;
-    return ps.chosen && ps.chosenFor === here ? ps.chosen : here;
+    return ps.info?.here ?? null;
   }
   apply(info) {
     Object.assign(this, { here: info.here, remotes: info.remotes, children: info.children, child: info.child, folder: info.folder, note: info.note });
   }
 
   // The focused folder's GitHub remote: the one you picked for the folder, else origin,
-  // then upstream, then the first; a folder without one has none (the view then offers
-  // the repos inside it and the ones you looked at recently).
+  // then upstream, then the first; a folder without one has none (the view then says why,
+  // and offers the repos inside it when it holds some).
   check(cx) {
     const loc = location(), pid = focused()?.pane ?? null;
-    const key = JSON.stringify([pid, loc, (shared("ada.folderRepo") ?? {})[loc.cwd] ?? null]);
+    const key = JSON.stringify([pid, loc, (shared("ada.folderRepo") ?? {})[loc.cwd] ?? null, (shared(REMOTE) ?? {})[loc.cwd] ?? null]);
     if (key === this.where) return;
     const moved = pid !== this.paneId;
     this.paneId = pid; this.where = key;
@@ -278,7 +344,7 @@ export default class GitHub extends View {
         const m = /^(\S+)\s+\S*github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?\s/.exec(line);
         if (m && !remotes.some((x) => x.name === m[1])) remotes.push({ name: m[1], repo: `${m[2]}/${m[3]}` });
       }
-      const by = (n) => remotes.find((x) => x.name === n)?.repo, picked = store.picked[loc.cwd];
+      const by = (n) => remotes.find((x) => x.name === n)?.repo, picked = (shared(REMOTE) ?? {})[loc.cwd];
       ps.info = {
         folder: loc.cwd, remotes, children: f.children, child: f.pick,
         here: (picked && remotes.some((x) => x.repo === picked) ? picked : null) ?? by("origin") ?? by("upstream") ?? remotes[0]?.repo ?? null,
@@ -299,24 +365,16 @@ export default class GitHub extends View {
     if (repo !== store.repo) { store.repo = repo; if (repo) this.loadIssues(cx); }
     cx.notify();
   }
-  // A repo chosen by hand. One of the folder's remotes: for the folder. Another: for
-  // this pane. Pinned: the pin moves to it.
+  // One of the folder's remotes, chosen when it has several: for the folder, in every
+  // panel (the Issues graph reads it too).
   choose(repo, cx) {
-    const ps = this.pane();
-    if (this.remotes?.some((x) => x.repo === repo)) {
-      store.picked[this.folder] = repo; ps.chosen = null;
-      if (ps.info) ps.info.here = repo;
-      this.here = repo;
-    } else { ps.chosen = repo; ps.chosenFor = this.here ?? null; }
-    if (store.pinned) { store.pinned = repo; try { localStorage.setItem("pinned", repo); } catch {} }
     this.menu = false;
+    if (!this.remotes?.some((x) => x.repo === repo)) return void cx.notify();
+    setShared(REMOTE, { ...(shared(REMOTE) ?? {}), [this.folder]: repo });
+    const ps = this.pane();
+    if (ps.info) ps.info.here = repo;
+    this.here = repo;
     this.show(repo, cx);
-  }
-  // Pinned, the panel stops following the focused pane: one repo, one place in it.
-  pin(cx) {
-    store.pinned = store.pinned ? null : store.repo;
-    try { store.pinned ? localStorage.setItem("pinned", store.pinned) : localStorage.removeItem("pinned"); } catch {}
-    this.show(this.target(this.pane()), cx);
   }
 
   // A scroll area that keeps its place, per repo and page: coming back to a pane, a tab
@@ -341,17 +399,17 @@ export default class GitHub extends View {
       .when(Boolean(max), (el) => el.child(div().absolute().right(2).w(4).rounded(2).bg(alpha(t.muted, 0.3)).h(thumb).top(((view - thumb) * y) / max)));
   }
 
-  // The repo switcher, under the header's repo name: this folder's GitHub remotes, then
-  // the repos looked at recently.
+  // The remote switcher, under the header's remote: the folder's GitHub remotes (git's
+  // name for each, then the repo it points at); in a folder of repos, those repos first.
   repoMenu(t) {
-    const item = (repo, sub, id) => h_flex().id(id).h(28).px(8).gap(7).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+    const item = (x, id) => h_flex().id(id).h(28).px(8).gap(7).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => this.choose(repo, cx))
-      .child(div().w(12).flex_none().child(repo === store.repo ? svg("mods/workspace-chrome/check.svg").size(11).text_color(t.accent) : div()))
-      .child(div().flex_1().min_w(0).truncate().text_size(12).child(repo))
-      .when(Boolean(sub), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(sub)));
+      .on_click((_e, cx) => this.choose(x.repo, cx))
+      .child(div().w(12).flex_none().child(x.repo === store.repo ? svg("mods/workspace-chrome/check.svg").size(11).text_color(t.accent) : div()))
+      .child(div().flex_none().text_size(12).font_medium().child(x.name))
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(x.repo));
     const head = (text) => div().px(8).pt(6).pb(2).text_size(10).font_semibold().text_color(t.dim).child(text);
-    const mine = this.remotes ?? [], others = store.recent.filter((r) => !mine.some((x) => x.repo === r));
+    const mine = this.remotes ?? [];
     const inside = (this.children ?? []).length > 1 ? this.children : [];
     const sub = (name, i) => h_flex().id(`menu-child-${i}`).h(28).px(8).gap(7).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -362,12 +420,11 @@ export default class GitHub extends View {
     return v_flex().id("gh-repo-menu").absolute().top(40).right(10).w(300).p(4).rounded(9).bg(t.raised ?? t.background).border_1().border_color(t.border).shadow_lg()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .when(inside.length > 0, (el) => el.child(head("Repos in this folder")).children(inside.map(sub)))
-      .when(mine.length > 0, (el) => el.child(head(inside.length ? `Remotes of ${this.child}` : "This folder")).children(mine.map((x, i) => item(x.repo, x.name, `menu-remote-${i}`))))
-      .when(others.length > 0, (el) => el.child(head("Recent")).children(others.map((r, i) => item(r, null, `menu-recent-${i}`))))
-      .when(!mine.length && !others.length, (el) => el.child(div().p(8).text_size(11.5).text_color(t.dim).child("No GitHub repos yet")));
+      .when(mine.length > 0, (el) => el.child(head(inside.length ? `Remotes of ${this.child}` : "Remotes")).children(mine.map((x, i) => item(x, `menu-remote-${i}`))))
+      .when(!mine.length, (el) => el.child(div().p(8).text_size(11.5).text_color(t.dim).child("No GitHub remote")));
   }
 
-  // No repo for this folder: why, and the recent repos to open instead.
+  // No repo for this folder: why (and, in a folder of repos, those repos).
   emptyView(t) {
     return v_flex().p(14).gap(10)
       .child(div().text_size(12).text_color(t.dim).child(this.note ?? "Looking for the repo…"))
@@ -376,17 +433,25 @@ export default class GitHub extends View {
         .children(this.children.map((name, i) => h_flex().id(`empty-child-${i}`).h(28).px(8).gap(7).items_center().rounded(6).cursor_pointer()
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { pickRepo(this.folder, name); cx.notify(); })
           .child(svg("mods/workspace-chrome/folder.svg").size(12).flex_none().text_color(t.dim))
-          .child(div().min_w(0).truncate().text_size(12).child(name))))))
-      .when(store.recent.length > 0, (el) => el.child(v_flex().gap(2)
-        .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("Recent"))
-        .children(store.recent.map((r, i) => h_flex().id(`empty-recent-${i}`).h(28).px(8).gap(7).items_center().rounded(6).cursor_pointer()
-          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.choose(r, cx))
-          .child(svg("mods/ada-github/github.svg").size(12).flex_none().text_color(t.dim))
-          .child(div().min_w(0).truncate().text_size(12).child(r))))));
+          .child(div().min_w(0).truncate().text_size(12).child(name))))));
   }
 
+  // Reads the repo for every panel that shows it (see hub.js), unless it is read already
+  // or being read. True while a read is under way: what it brings lands through adopt().
+  pull(cx, force = false) {
+    const repo = this.repo;
+    if (!repo) return false;
+    if (hub.claim(repo, force)) cx.spawn(async (cx) => { await hub.read(repo, () => cx.notify()); cx.notify(); });
+    return hub.busy(hub.peek(repo));
+  }
+
+  // Open and Closed come with the repo's read. All, and closed issues past the first
+  // hundred ("Load more"), are asked for here.
   loadIssues(cx, force = false, more = false) {
     const repo = this.repo, scope = this.scope, k = `${repo} ${scope}`;
+    if (repo && scope !== "ALL" && !more) return void this.pull(cx, force);
+    // All comes from the repo's read too, when that holds every issue.
+    if (repo && !more && (this.pull(cx, force) || complete(hub.peek(repo)))) return void adopt();
     const c = store.lists[k];
     if (!repo || c?.loading || (!force && !more && fresh(c))) return;
     const [owner, name] = repo.split("/");
@@ -396,7 +461,7 @@ export default class GitHub extends View {
       try {
         const d = await gql(Q_ISSUES, { owner, name, states: scope === "ALL" ? null : scope, after: more ? old.after : null });
         const got = d.repository.issues;
-        store.lists[k] = { issues: [...(more ? old.issues : []), ...got.nodes], total: got.totalCount, after: got.pageInfo.hasNextPage ? got.pageInfo.endCursor : null, at: Date.now() };
+        store.lists[k] = { issues: [...(more ? old.issues : []), ...got.nodes], total: got.totalCount, after: got.pageInfo.hasNextPage ? got.pageInfo.endCursor : null, at: Date.now(), more };
       } catch (e) {
         store.lists[k] = { ...old, at: Date.now(), error: String(e.message ?? e) };
       }
@@ -411,7 +476,7 @@ export default class GitHub extends View {
       const it = c.data?.items.find((i) => i.content?.number === number && i.content.repository?.nameWithOwner === repo);
       if (it) return it.content;
     }
-    return null;
+    return hub.find(repo, number); // any repo or project read, the Issues graph's included
   }
 
   loadIssue(repo, number, cx, force = false) {
@@ -437,9 +502,39 @@ export default class GitHub extends View {
     cx.notify();
   }
 
+  // An issue another mod asked to see (the Issues graph, on a click): its repo is shown
+  // and its page opened, once. A request left from before a restart is not answered,
+  // and one whose page you have since left is withdrawn (the graph marks it while it stands).
+  answer(cx) {
+    const ask = shared(OPEN);
+    if (!ask?.repo || !ask.number) return;
+    if (ask.at !== store.asked) {
+      const old = store.asked === undefined && Date.now() - ask.at > 15000;
+      store.asked = ask.at;
+      if (old) return;
+      // Another repo's issue (a project spans repos) opens here too: the repo stays the folder's.
+      this.view = "issues";
+      this.openIssue(ask.repo, ask.number, cx);
+    } else if (!(this.issue?.repo === ask.repo && this.issue.number === ask.number)) setShared(OPEN, null);
+  }
+
+  // What is shown, checked again once it is older than hub.CHECK (each load below does
+  // nothing while what it has is recent). Only while the panel can be seen.
+  keepFresh(cx) {
+    if (!this.repo || appWindow()?.visible === false || !shownTo(layout(), (n) => n.content?.mod === "ada-github")) return;
+    if (this.issue) this.loadIssue(this.issue.repo, this.issue.number, cx);
+    else if (this.view === "issues") this.loadIssues(cx);
+    else if (this.project) this.loadProject(cx);
+    else this.loadProjects(cx);
+  }
+
+  // The projects come with the repo's read; asked for here only when that read couldn't
+  // have them.
   loadProjects(cx, force = false) {
     const repo = this.repo, c = store.projectLists[repo];
-    if (!repo || c?.loading || (!force && fresh(c))) return;
+    if (!repo) return;
+    if (this.pull(cx, force) || hub.peek(repo)?.projects) return;
+    if (c?.loading || (!force && fresh(c))) return;
     const [owner, name] = repo.split("/");
     store.projectLists[repo] = { list: [], ...c, loading: true, error: null };
     cx.spawn(async (cx) => {
@@ -460,10 +555,30 @@ export default class GitHub extends View {
   // The open project's items. Open items are filtered by GitHub (is:open: one page for
   // most projects); All reads every page. A first read shows each page as it lands; a
   // read again keeps what's shown until it's whole.
+  //
+  // Open items of one of the repo's projects are first looked for in the repo's read
+  // (see adopt): when they are all there, nothing is asked for.
   loadProject(cx, force = false) {
-    const p = this.project, k = this.projectKey(), c = store.projects[k];
-    if (!p || c?.loading || (!force && fresh(c))) return;
-    const open = this.projectOpen;
+    const p = this.project, k = this.projectKey();
+    if (!p || store.projects[k]?.loading) return;
+    if (force && store.projects[k]) store.projects[k].at = 0;
+    const open = this.projectOpen, h = hub.peek(this.repo);
+    // Worth looking there unless the read is whole and knows the project isn't the repo's.
+    const there = open && (!hub.whole(h) || Boolean(h.projects?.some((x) => x.id === p.id && x.linked)));
+    if (there && this.pull(cx, force)) return;
+    adopt();
+    // Open items read on their own: through the shared read, so the Issues graph has them too.
+    // (Asked every tick while shown: the hub decides when to check or read, see take in hub.js.)
+    if (open) {
+      const c = store.projects[k];
+      if (!force && c?.fromRepo && hub.fresh(hub.peek(c.fromRepo))) return; // all there in the repo's read
+      if (hub.claimProject(p.id, force)) {
+        cx.spawn(async (cx) => { await hub.readProject(p.id, () => { adopt(); cx.notify(); }); store.rev = -1; adopt(); cx.notify(); });
+      }
+      return;
+    }
+    const c = store.projects[k];
+    if (fresh(c)) return;
     store.projects[k] = { ...c, loading: true, pages: 0, error: null };
     cx.spawn(async (cx) => {
       try {
@@ -502,9 +617,10 @@ export default class GitHub extends View {
 
   loading() {
     if (this.issue) return store.details[`${this.issue.repo}#${this.issue.number}`]?.loading;
-    if (this.view === "issues") return store.lists[`${this.repo} ${this.scope}`]?.loading;
-    if (this.project) return store.projects[this.projectKey()]?.loading;
-    return this.projects?.loading;
+    const reading = hub.busy(hub.peek(this.repo)); // the repo's read, which most views show
+    if (this.view === "issues") return store.lists[`${this.repo} ${this.scope}`]?.loading || reading;
+    if (this.project) return store.projects[this.projectKey()]?.loading || (this.projectOpen && reading);
+    return this.projects?.loading || reading;
   }
 
   // --- look ---
@@ -636,7 +752,17 @@ export default class GitHub extends View {
 
   // Which columns a list needs: one any of its rows fills is kept, at its width, on every row.
   slots(xs, extra = {}) {
+    // A list from several repos (a project spanning them) names the repo on every row;
+    // otherwise only a row from another repo does.
+    const many = new Set(xs.map((x) => x.repository?.nameWithOwner ?? this.repo)).size > 1;
     return {
+      many,
+      // The number, as wide as the longest one in the list needs (with the repo's name
+      // before it when named): about 6 px a character at this size, and never past 128.
+      number: Math.min(128, Math.max(44, ...xs.map((x) => {
+        const r = x.repository?.nameWithOwner ?? this.repo, name = many || r !== this.repo ? r.split("/")[1] : "";
+        return x.number ? Math.ceil((name.length + 1 + String(x.number).length) * 6.2) + 4 : 0;
+      }))),
       type: xs.some((x) => x.issueType),
       pr: xs.some((x) => x.closedByPullRequestsReferences?.nodes.length),
       comments: xs.some((x) => x.comments?.totalCount),
@@ -666,7 +792,7 @@ export default class GitHub extends View {
     const blocks = x.blocking?.totalCount ?? 0;
     const pr = x.closedByPullRequestsReferences?.nodes ?? [];
     const repo = x.repository?.nameWithOwner ?? this.repo;
-    const other = repo !== this.repo;
+    const other = repo !== this.repo || Boolean(s.many); // the repo is named
     const opens = x.number && x.__typename !== "PullRequest" && x.__typename !== "DraftIssue";
     const slot = (w, child) => div().w(w).flex_none().min_w(0).flex().items_center().when(Boolean(child), (el) => el.child(child));
     return h_flex().id(o.id ?? `issue-${repo}-${x.number}`).h(height).flex_none().pl(o.inset ?? 10).pr(10).items_start()
@@ -681,7 +807,10 @@ export default class GitHub extends View {
           .when(blocks > 0, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.blocked).child(`blocks ${blocks}`)))
           .children([this.progress(t, x.subIssuesSummary?.total, x.subIssuesSummary?.completed)].filter(Boolean)))
         .child(h_flex().h(18).gap(6).items_center().min_w(0).text_size(10.5).text_color(t.dim)
-          .child(slot(44, x.number ? div().truncate().child(`${other ? repo.split("/")[1] : ""}#${x.number}`) : null))
+          // The number is never cut: a long repo name before it gives way instead.
+          .child(slot(s.number ?? 44, x.number ? h_flex().min_w(0).items_center()
+            .when(other, (el) => el.child(div().min_w(0).truncate().child(repo.split("/")[1])))
+            .child(div().flex_none().child(`#${x.number}`)) : null))
           .when(s.type, (el) => el.child(slot(62, x.issueType ? this.pill(t, x.issueType.name, this.named(t, x.issueType.color), false) : null)))
           .when(s.status, (el) => el.child(slot(82, o.status ? this.pill(t, o.status.name, this.named(t, o.status.color)) : null)))
           .child(h_flex().flex_1().min_w(0).gap(8).items_center().overflow_hidden()
@@ -955,16 +1084,15 @@ export default class GitHub extends View {
   projectsView(t, cx) {
     if (this.project) return this.projectView(t, cx);
     this.loadProjects(cx);
-    const p = this.projects ?? { list: [] };
+    const p = this.projects ?? { list: [] }, list = p.list.filter((x) => x.linked); // the projects this repo is in
     return this.scrolled(t, "projects", v_flex().id("gh-projects").w_full().p(6)
-      .children(p.list.map((x, i) => h_flex().id(`project-${x.id}`).h(36).flex_none().px(10).gap(8).items_center().rounded(7).cursor_pointer()
+      .children(list.map((x, i) => h_flex().id(`project-${x.id}`).h(36).flex_none().px(10).gap(8).items_center().rounded(7).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.openProject(x, cx))
-        .child(svg("mods/ada-github/kanban.svg").size(14).flex_none().text_color(x.linked ? t.accent : t.dim))
+        .child(svg("mods/ada-github/kanban.svg").size(14).flex_none().text_color(t.accent))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(x.title))
-        .when(Boolean(x.linked), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("this repo")))
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(`#${x.number}`))))
-      .when(!p.list.length, (el) => el.child(div().p(12).text_size(12).text_color(p.error ? t.blocked : t.dim)
-        .child(p.error ?? (p.loading ? "Reading projects…" : "No projects")))));
+      .when(!list.length, (el) => el.child(div().p(12).text_size(12).text_color(p.error ? t.blocked : t.dim)
+        .child(p.error ?? (p.loading || hub.busy(hub.peek(this.repo)) ? "Reading projects…" : "This repo is in no project")))));
   }
 
   projectView(t, cx) {
@@ -1096,6 +1224,8 @@ export default class GitHub extends View {
   }
 
   render(cx) {
+    adopt();
+    if (shared(OPEN) && shared(OPEN).at !== store.asked) cx.spawn(async (cx) => this.answer(cx)); // asked just now: not left to the timer
     const t = theme();
     const loading = this.loading();
     const nav = JSON.stringify(store.nav);
@@ -1118,23 +1248,22 @@ export default class GitHub extends View {
           .child(tab("projects", "Projects", "mods/ada-github/kanban.svg")))
         .when(this.view === "issues" && Boolean(c?.total), (el) => el.child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(String(c.total))))
         .child(div().flex_1())
-        // The repo: a switcher (this folder's remotes, recent repos), and the pin.
-        .when(Boolean(this.repo) || store.recent.length > 0 || (this.children?.length ?? 0) > 0, (el) => el.child(h_flex().id("gh-repo").min_w(0).h(26).px(6).gap(4).items_center().rounded(6).cursor_pointer()
-          .text_size(11).text_color(this.menu ? t.foreground : t.dim).when(Boolean(this.menu), (x) => x.bg(t.hover)).hover((x) => x.bg(t.hover).text_color(t.foreground))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click((_e, cx) => { this.menu = !this.menu; cx.notify(); })
-          .child(svg("mods/ada-github/github.svg").size(11).flex_none())
-          .when(Boolean(this.child) && (this.children?.length ?? 0) > 1, (x) => x.child(div().flex_none().text_color(t.muted).child(`${this.child} ·`)))
-          .child(div().min_w(0).truncate().child(this.repo ?? "Choose a repo"))
-          .when(Boolean(this.repo) && !store.pinned && this.repo !== this.here, (x) => x.child(div().flex_none().text_size(10).text_color(t.dim).child("· not this folder")))
-          .when((this.remotes?.length ?? 0) > 1, (x) => x.child(div().flex_none().px(4).rounded(4).bg(t.raised).text_size(9.5).text_color(t.muted).child(String(this.remotes.length))))
-          .child(svg("mods/workspace-chrome/chevron-down.svg").size(10).flex_none())))
-        .when(Boolean(this.repo), (el) => el.child(div().id("gh-pin").size(26).flex_none().rounded(6).flex().items_center().justify_center().cursor_pointer()
-          .text_color(store.pinned ? t.accent : t.dim).when(Boolean(store.pinned), (x) => x.bg(alpha(t.accent, 0.14)))
-          .hover((x) => x.bg(t.hover).text_color(t.foreground))
-          .tooltip(store.pinned ? "Unpin: follow the focused pane again" : "Pin: keep this repo wherever you are")
-          .on_click((_e, cx) => this.pin(cx))
-          .child(svg(store.pinned ? "mods/workspace-chrome/pin.svg" : "mods/workspace-chrome/pin-off.svg").size(13))))
+        // The repo comes from the folder's git remote. It can be switched only between the
+        // folder's own: several GitHub remotes, or the repos of a folder of repos.
+        .when(Boolean(this.repo), (el) => {
+          const remote = (this.remotes ?? []).find((x) => x.repo === this.repo) ?? null;
+          const can = (this.remotes?.length ?? 0) > 1 || (this.children?.length ?? 0) > 1;
+          return el.child(h_flex().id("gh-repo").min_w(0).h(26).px(6).gap(4).items_center().rounded(6).text_size(11).text_color(this.menu ? t.foreground : t.dim)
+            .tooltip(remote ? `git remote ${remote.name}: ${remote.repo}` : this.repo)
+            .when(can, (x) => x.cursor_pointer().when(Boolean(this.menu), (y) => y.bg(t.hover)).hover((y) => y.bg(t.hover).text_color(t.foreground))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { this.menu = !this.menu; cx.notify(); }))
+            .child(svg("mods/workspace-chrome/git-branch.svg").size(11).flex_none())
+            .when(Boolean(this.child) && (this.children?.length ?? 0) > 1, (x) => x.child(div().flex_none().text_color(t.muted).child(`${this.child} ·`)))
+            .when(Boolean(remote), (x) => x.child(div().flex_none().text_color(t.muted).font_medium().child(remote.name)))
+            .child(div().min_w(0).truncate().child(this.repo))
+            .when(can, (x) => x.child(svg("mods/workspace-chrome/chevron-down.svg").size(10).flex_none())));
+        })
         .when(Boolean(this.repo), (el) => el.child(this.iconButton(t, "gh-refresh", "mods/ada-github/refresh.svg", "Read again", (cx) => this.refresh(cx), Boolean(loading)))))
       .when(!this.repo, (el) => el.child(this.emptyView(t)))
       .when(Boolean(this.repo) && Boolean(this.issue), (el) => el.child(this.issueView(t, cx)))

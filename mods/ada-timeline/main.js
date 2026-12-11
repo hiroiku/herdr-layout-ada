@@ -9,7 +9,7 @@
 // change (a folder watch, no timer), and each only from where the last read stopped.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, panes, spaces, focused, exec, run, theme, home, appHome, watchFolder, readTextFile } from "herdr";
+import { agents, panes, spaces, focused, exec, run, theme, layout, props, home, appHome, watchFolder, readTextFile } from "herdr";
 
 // Display names, from names.json in the app's folder: an account's email or a profile's
 // folder shown as something else (for screen sharing, screenshots), e.g.
@@ -29,6 +29,16 @@ function readNames(cx) {
 const accountName = (v) => (v && NAMES.accounts[v]) || v;
 const profileName = (v) => (v && NAMES.profiles[v]) || v;
 
+
+// The panels this one shares its place with (a layout stack), by their mod, as the switch names them.
+const SWITCH = { "ada-timeline": "Agents", "ada-issue-flow": "Issues" };
+const tabName = (c) => (c.content?.props?.mode === "project" ? "Project" : SWITCH[c.content?.mod] ?? c.id);
+function find(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return node;
+  for (const c of node.children ?? []) { const hit = find(c, id); if (hit) return hit; }
+  return null;
+}
 
 const RANGES = [["1h", 3600], ["5h", 5 * 3600], ["1d", 86400], ["7d", 7 * 86400]];
 const ROW = 28;
@@ -105,6 +115,8 @@ function harnessOf(program) {
 
 export default class AgentTimeline extends View {
   init(_props, cx) {
+    const p = props();
+    this.slot = { stack: p?.stack ?? null, id: p?.id ?? null }; // the stack this copy is a child of, for the switch
     readNames(cx);
     cx.timer.every(30000, readNames);
     // The time axis's span, remembered like the scope.
@@ -429,6 +441,7 @@ export default class AgentTimeline extends View {
     const head = (label, width, right = false) => div().w(width).flex_none().whitespace_nowrap().overflow_hidden().text_size(10.5).text_color(t.dim).when(right, (el) => el.text_right()).child(label);
     return v_flex().id("agent-timeline").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(12)
       .child(h_flex().h(38).flex_none().px(12).gap(10).items_center().border_b(1).border_color(t.border)
+        .when(Boolean(this.switcher(t)), (el) => el.child(this.switcher(t)))
         .child(div().text_size(12.5).font_semibold().child("Agents in this tab").tooltip(this.scope === "all"
           ? "Agents in this tab's panes with all their subagents, and the past sessions that ran in their folders"
           : "Agents open in this tab's panes, with the subagents still at work"))
@@ -459,6 +472,15 @@ export default class AgentTimeline extends View {
         .when(!rows.length, (el) => el.child(div().p(12).text_size(12).text_color(this.error ? t.blocked : t.dim)
           .child(this.error ?? (this.read ? "No agent sessions in this range" : "Reading transcripts…")))))
       .child(this.footer(t, counted));
+  }
+
+  // The stack's children as a switch: this panel and the ones it shares its place with.
+  switcher(t) {
+    const node = this.slot.stack ? find(layout(), this.slot.stack) : null;
+    if (!node?.children?.length) return null;
+    const active = node.active ?? node.children[0].id;
+    return h_flex().gap(2).p(2).rounded(7).border_1().border_color(t.border).children(node.children.map((c) =>
+      this.chip(t, `switch-${c.id}`, tabName(c), c.id === active, () => run("layout.select", { stack: this.slot.stack, child: c.id }))));
   }
 
   chip(t, id, label, on, fn) {
