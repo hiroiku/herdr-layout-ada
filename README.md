@@ -2,7 +2,8 @@
 
 One sidebar for every space, tab, pane and agent, the questions agents are waiting on
 (answered from there), and your Claude Code and Codex usage with where it's headed; a
-side panel for Files, Git and GitHub issues and projects; a timeline of every agent session.
+side panel for Files, Git and GitHub issues and projects; under the panes, a timeline of
+every agent session and a graph of the repo's issues by what blocks what.
 
 ![ADA](preview.png)
 
@@ -36,6 +37,8 @@ panel, Claude Code or Codex for Usage and for Asks' plain-text questions.
 - **GitHub** runs `gh api graphql` for the focused repo and fetches avatars from
   github.com once each.
 - **Timeline** reads Claude Code and Codex transcripts on this machine.
+- **Issue graph** reads the same GitHub data as the GitHub panel, and this machine's git
+  worktrees and agent sessions to tell which issues are being worked on.
 
 ## Display names
 

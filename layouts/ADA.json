@@ -199,16 +199,50 @@
             },
             {
               "id": "timeline",
-              "type": "block",
+              "type": "stack",
               "size": {
                 "px": 320
               },
               "min": 160,
               "max": 900,
               "hidden": true,
-              "content": {
-                "mod": "ada-timeline"
-              }
+              "active": "timeline-agents",
+              "children": [
+                {
+                  "id": "timeline-agents",
+                  "type": "block",
+                  "content": {
+                    "mod": "ada-timeline",
+                    "props": {
+                      "stack": "timeline",
+                      "id": "timeline-agents"
+                    }
+                  }
+                },
+                {
+                  "id": "flow",
+                  "type": "block",
+                  "content": {
+                    "mod": "ada-issue-flow",
+                    "props": {
+                      "stack": "timeline",
+                      "id": "flow"
+                    }
+                  }
+                },
+                {
+                  "id": "flow-project",
+                  "type": "block",
+                  "content": {
+                    "mod": "ada-issue-flow",
+                    "props": {
+                      "stack": "timeline",
+                      "id": "flow-project",
+                      "mode": "project"
+                    }
+                  }
+                }
+              ]
             }
           ],
           "padding": 8,

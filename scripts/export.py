@@ -30,6 +30,7 @@ MODS = {
     "ada-timeline": "agent-timeline",
     "ada-git-graph": "git-graph",
     "ada-git-tabs": "git-tabs",
+    "ada-issue-flow": "issue-flow",
 }
 SHIPPED = {"workspace-chrome", "pane", "files", "changes"}
 SKIP = {"gpui-kit.d.ts", "jsconfig.json", ".DS_Store"}
@@ -39,9 +40,14 @@ RENAMED = {old: new for new, old in MODS.items() if old != new}
 
 
 def rename(text):
-    """Each renamed mod's paths (mods/<name>/) and key actions (<name>.<command>)."""
+    """Each renamed mod's paths (mods/<name>/) and the places code names a mod: a layout
+    node's `mod === "<name>"`, `{ mod: "<name>" }` and `{ name: "<name>" }` (overlays,
+    mod.open), and a `"<name>": ` key (the bottom panel's tab labels). A layout node's id
+    ("github") and an element's id are not names of mods and are left alone."""
     for old, new in RENAMED.items():
         text = text.replace(f"mods/{old}/", f"mods/{new}/")
+        text = re.sub(rf'((?:mod ===? |mod: |name: )"){re.escape(old)}"', rf'\g<1>{new}"', text)
+        text = re.sub(rf'([{{,] *)"{re.escape(old)}": "', rf'\g<1>"{new}": "', text)
     return text
 
 

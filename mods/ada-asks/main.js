@@ -2,7 +2,7 @@
 // answered from here (the Asks panel's delivery, in the sidebar's width). Detection lives in
 // mods/ada-tabs (always shown); this mod shows the shared state and delivers answers with hc.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { spaces, focused, run, theme, hc, exec, nextCommand, appHome, settings, shared } from "herdr";
 import { readState, update, stillAsking, stillIdle, liveTerminal, wizardOn, declinedOn, logAnswer, age, loadConfig } from "./state.js";
 
@@ -36,6 +36,7 @@ function iconOf(p, size, color) {
 export default class Asks extends View {
   init(_props, cx) {
     this.all = true; // every space's asks
+    this.scroll = ScrollHandle.new(); // the list's position, kept here so a re-render or a resize does not lose it
     this.other = null; this.otherText = "";
     // Multi-question cards: which question is unfolded, and the answers drafted so far
     // ({ [ask.id]: { [index]: text } }). Sent together with "Send answers".
@@ -299,11 +300,14 @@ export default class Asks extends View {
   fit() {
     const block = shared("ada.spacesBlock");
     if (this.own == null || this.content == null) return;
+    // A resize asked for and not yet landed: the heights read now are half old, half new (Spaces
+    // already moved, this block not yet), and acting on them bounces the block (610, 566, 610).
+    if (this.asked != null && Date.now() - this.askedAt < 600) return;
     const want = HEAD + (this.content > 0 ? this.content + 6 : 0);
     const most = block == null ? want : Math.max(HEAD + 120, Math.round((block + this.own) / 2));
     const px = Math.round(Math.min(want, most));
     if (Math.abs(px - this.own) <= 1 || px === this.asked) return;
-    this.asked = px;
+    this.asked = px; this.askedAt = Date.now();
     run("layout.resize", { id: "sidebar-asks", px });
   }
 
@@ -325,7 +329,7 @@ export default class Asks extends View {
         .child(div().flex_1())
         .child(div().id("asks-today").text_size(10).tooltip("Asks answered from here in the last 24 hours")
           .child(pending.length ? `${today} today` : today ? `none waiting · ${today} today` : "none waiting")))
-      .child(v_flex().id("asks-rows").flex_1().min_h(0).overflow_y_scroll().px(8)
+      .child(v_flex().id("asks-rows").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.scroll).px(8)
         .child(v_flex().id("asks-content").flex_none().gap(6).when(pending.length > 0, (el) => el.pb(6))
           .on_size_change((size) => { this.content = pending.length ? size.height / zoom : 0; this.fit(); })
           .children(pending.map((a) => this.card(a, t, now)))));

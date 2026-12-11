@@ -50,11 +50,25 @@ Left to right: a 268px sidebar on the `chrome` background, then the work area.
    - Git: a 34px header with Changes / History tabs over shipped `changes` and a commit
      graph (every branch, remote and tag; lanes in their own colors),
    - GitHub: Issues and Projects of the focused pane's repo.
-3. **Agent timeline** (320px, hidden until the status bar's agent count is clicked):
-   the tab's agent sessions (Running, or All including past ones; a search field filters)
-   as rows of session and subagents with
-   status, profile, model, effort, tokens, branch and what it is doing now, beside a time
-   axis (1h, 5h, 1d, 7d) where busy stretches are bars.
+3. **Bottom panel** (320px, hidden until the status bar's agent count is clicked), with
+   an Agents / Issues / Project switch at its top left:
+   - Agents: the tab's agent sessions (Running, or All including past ones; a search
+     field filters) as rows of session and subagents with status, profile, model,
+     effort, tokens, branch and what it is doing now, beside a time axis (1h, 5h, 1d,
+     7d) where busy stretches are bars.
+   - Issues: the focused repo's open issues as a dependency graph. Columns are Done
+     (closed within 1d, 3d or 7d, or Off), In progress, Ready, then "Blocked · N steps
+     away" by the longest chain of open blockers; arrows run from blocker to blocked
+     and light up as a chain under the pointer. Rows are milestones (a child takes its
+     parent's), else the topmost parent, else the rest; inside a row each parent with
+     children there is a sub-row joined by a thin branch. Cards are 24px: the Status
+     icon of the issue's project (shape by position in the Status order, the option's
+     color), number, title, then badges (→N it unblocks, sub-issue count, PR, branch,
+     the agent on it as a chip that focuses its pane). Rows fold (remembered), long
+     Ready lists collapse to "N ready", the row under the pointer is faintly lit, and a
+     click opens the issue in the GitHub panel.
+   - Project: the same graph for a GitHub project the repo is in (a switch when there
+     are several).
 4. **Status bar** (28px): Herdr's status line; the agent count lights up while the
    timeline is shown.
 
@@ -91,6 +105,10 @@ Left to right: a 268px sidebar on the `chrome` background, then the work area.
   faint. A project's "Overall" row counts what Open or All shows. Where you were (tab,
   project, scroll) is kept per repo across restarts.
 - **Timeline**: Running / All, a search, and a time axis of 1h, 5h, 1d or 7d (remembered).
+- **Issue graph**: "In progress" is a Status naming progress, doing or review (or 作業中,
+  進行中, 対応中, レビュー), a linked pull request, a worktree or session on a branch
+  naming the issue, or an agent there. Backlog issues are left out unless something
+  depends on them. An arrow that would cross a card runs along the row's top margin.
 - **Display names**: `names.json` in the app's folder (`{"accounts": {email: name},
   "profiles": {folder: name}}`) replaces account emails in Usage and profile names in the
   timeline; read on start and every 30 seconds.
@@ -104,11 +122,11 @@ Left to right: a 268px sidebar on the `chrome` background, then the work area.
   (column: `brand`, `sidebar-lists` = `spaces` (weight 1) / `sidebar-asks` (px, set by the
   mod) / `usage` (px, set by the mod), `sidebar-footer`) and `work` (column: `tabs`,
   `work-split` (padding 8, gap 8) = `work-body` (row: `main`, `panel` with the
-  `panel-body` stack of `files`, `git` (stack with a header) and `github`) / `timeline`,
-  then `status`).
+  `panel-body` stack of `files`, `git` (stack with a header) and `github`) / `timeline`
+  (stack of `timeline-agents`, `flow` and `flow-project`), then `status`).
 - **Mods**: `ada-spaces` (from shipped `spaces`), `ada-asks`, `ada-usage`, `ada-tabs`
   (from shipped `tabs`, and the Asks engine), `ada-status` (from `workspace-status`),
-  `ada-github`, `ada-timeline`, `ada-git-graph`, `ada-git-tabs`. Shipped mods used as they
+  `ada-github`, `ada-timeline`, `ada-issue-flow`, `ada-git-graph`, `ada-git-tabs`. Shipped mods used as they
   are: `workspace-chrome`, `pane`, `files`, `changes`; shipped icons from `icons/`.
 - **Sizing between blocks**: `ada-spaces` publishes `shared("ada.spacesNeed")` (its
   unscrolled height) and `shared("ada.spacesBlock")` (its block's height); `ada-asks`
@@ -130,6 +148,12 @@ Left to right: a 268px sidebar on the `chrome` background, then the work area.
 - **GitHub**: `gh api graphql` (issues, sub-issues, relations, projects v2, milestone
   counts); avatars fetched once with `curl` into `data/`.
 - **Timeline**: `ada-timeline/scan.py` reads Claude Code and Codex transcripts.
+- **GitHub data** is read once for both panels: `hub.js` (the same file in `ada-github`
+  and `ada-issue-flow`) keeps it in shared state and on disk (`data/github-hub/`),
+  checks a shown repo or project every minute (the repo by ETag, a project by its
+  `updatedAt` and Status options, so a check usually costs nothing) and reads it whole
+  every ten minutes. `shared("ada.openIssue")` asks the GitHub panel to show an issue;
+  `shared("ada.flowShut")` keeps the folded rows.
 - **Commands**: `pane.focus`, `agent.focus`, `space.move`, `tab.move`, `tab.select`,
   `layout.resize`, `layout.select`, `layout.show` / `hide`, `terminal.peek`.
 
